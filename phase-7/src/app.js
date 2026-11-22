@@ -73,8 +73,15 @@ async function startRecording(){
         }
     }, 1000);
 
-    // get the mic stream
-    micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    // get the mic stream; disable the browser's voice processing (on by default), which alters
+    // the reverberant decays the model estimates T60/C50 from
+    micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false
+        }
+    });
     // set mic to record at 16kHz sample rate
     audioContext = new AudioContext({sampleRate: 16000});
     // set mic stream as source
