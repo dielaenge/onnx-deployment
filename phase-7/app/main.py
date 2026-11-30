@@ -22,6 +22,7 @@ import os
 import uuid
 import time
 import math
+import base64
 
 # Identify Base Directory
 BASE_DIR = Path(__file__).resolve().parent
@@ -42,6 +43,26 @@ logger = logging.getLogger(__name__)
 # --- ONNX model path ---
 T60_MODEL_PATH = BASE_DIR / "models" / "t60_bape_2025-11-18_17-40-57.onnx"
 C50_MODEL_PATH = BASE_DIR / "models" / "c50_bape_2025-11-18_19-33-41.onnx"
+
+# --- Live spectrogram encoding ---
+# the standardized spectrogram is displayed in the range [-SPEC_DISPLAY_RANGE, +SPEC_DISPLAY_RANGE]; values outside are clipped
+# this must match the colour mapping of the cold-path spectrogram in src/app.js (renderSpectrogram)
+SPEC_DISPLAY_RANGE = 3.0
+
+def encode_spectrogram_u8(spec: np.ndarray) -> dict:
+    """Quantize a standardized spectrogram to uint8 display intensities and base64-encode it.
+
+    Sending the full [16, 2001] model input as JSON floats would cost ~700 KB per message (every 200 ms);
+    as uint8/base64 it is ~43 KB. The quantization is the same mapping the client uses for display, so no visible information is lost.
+    Bytes are row-major (C order): index = bin * n_frames + frame.
+    """
+    spec = np.nan_to_num(spec, nan=0.0, posinf=SPEC_DISPLAY_RANGE, neginf=-SPEC_DISPLAY_RANGE)
+    scaled = np.floor((spec + SPEC_DISPLAY_RANGE) / (2 * SPEC_DISPLAY_RANGE) * 255)
+    spec_u8 = np.ascontiguousarray(np.clip(scaled, 0, 255).astype(np.uint8))
+    return {
+        "shape": list(spec_u8.shape),
+        "b64": base64.b64encode(spec_u8.tobytes()).decode("ascii"),
+    }
 
 # contextlib.asynccontextmanager used witht the lifespan parameter is recommended for defining app startup and shutdown in FastAPI
 
@@ -145,7 +166,7 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
                 logger.info("%s samples available.", len(audio_buffer))
                 logger.info("ws_session_id: %s", ws_session_id)
                 
-                spectrogram_chunk = melspec_preprocessor(audio_buffer) # shape [16, 2000]
+                spectrogram_chunk = melspec_preprocessor(audio_buffer) # shape [16, 2001]
 
                 # calculate mean and standard
                 mean = spectrogram_chunk.mean()
@@ -153,15 +174,12 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
                 # standardize spectrogram tensor
                 standardized_spectrogram = (spectrogram_chunk - mean) / (std + 1e-12)  
 
-                # create spectrogram slice; leave first dimension at index 0 as is (16); slice second dimension to only last 100 frames (100 frames * 32 (hop size) = 3200 samples or 200ms);transform to list as I will send it via JSON which doesn'tz support numpy arrays                    
-                
-                spectrogram_latest100frames = standardized_spectrogram[:,-100:]
-                
-                # skip debugging spec dump if flag is off
+                # debugging spec dump: keep only the newest 100 frames (100 frames * 32 (hop size) = 3200 samples or 200ms) per stride, so the concatenated dump is comparable to the cold-path spectrogram (see compare_pipelines.py)
                 if DEBUG_SPEC_DUMP:
-                    accumulated_spec.append(spectrogram_latest100frames)
-                
-                spectrogram_latest100frames = spectrogram_latest100frames.tolist()
+                    accumulated_spec.append(standardized_spectrogram[:,-100:])
+
+                # live display: send the entire 4 s window the model sees, quantized to uint8 and base64-encoded
+                spectrogram_window = encode_spectrogram_u8(standardized_spectrogram)
 
                 # reshape to 4D nparray, add dimensions at 0 and 1 -> shape [1,1,16,2000]
                 onnx_input_spectrogram = np.expand_dims(standardized_spectrogram, axis=(0,1))
@@ -187,7 +205,7 @@ async def websocket_endpoint(websocket: WebSocket, session_id: str):
                         "params": c50_results["params"].tolist(),
                         "quantiles": c50_results["quantiles"].tolist()
                     },
-                    "spectrogram_latest100frames": spectrogram_latest100frames,
+                    "spectrogram_window": spectrogram_window,
                     "inference_time_ms": inference_time_ms
                 }
                 

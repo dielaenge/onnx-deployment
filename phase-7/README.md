@@ -28,7 +28,7 @@ The server ([`app/main.py`](app/main.py) `WS /ws`)
   - deletes the oldest 200ms/3200 sample-chunks and adds new, incoming chunks,
 - processes a new 4 second spectrogram every 200ms, and 
 - [runs both ONNX models **concurrently**](https://github.com/dielaenge/onnx-deployment/blob/106f0a5ab71e4ff428a1a68442eb474918217c61/phase-7/app/main.py#L169-L176) 
-- streams back response_json (params / quantiles / latents for both models, the newest spectrogram `spectrogram_latest100frames`, and `inference_time_ms`). Measured inference is ~30–60 ms per stride after warmup.
+- streams back response_json (params / quantiles / latents for both models, the full 4 s model-input spectrogram `spectrogram_window` as uint8/base64, and `inference_time_ms`). Measured inference is ~30–60 ms per stride after warmup.
 
 ## Cold path
 

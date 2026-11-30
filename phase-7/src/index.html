@@ -39,14 +39,34 @@
             <!-- Result Area -->
             <div id="result-area" class="hidden space-y-6 pt-4 border-t border-slate-800 text-left w-full">
 
+                <!-- Smoothing control: recursive average over the 200 ms estimates; shown together with the result plots -->
+                <div class="w-full max-w-sm space-y-1">
+                    <label id="smoothing-readout" for="smoothing-slider" class="block text-xs font-bold text-slate-400">Temporal smoothing: off</label>
+                    <input id="smoothing-slider" type="range" min="0" max="0.99" step="0.01" value="0" class="w-full accent-emerald-500">
+                    <p class="text-[10px] text-slate-600">Recursive average of the estimates (one every 200 ms): y[n] = α·y[n−1] + (1−α)·x[n]</p>
+                </div>
+
 
                 <!-- TOP: The Outputs (Side-by-Side Dual Dashboards) -->
                 <div class="grid grid-cols-1 xl:grid-cols-2 gap-6 w-full">
                     
                     <!-- Left Column: T60 Reverberation Decay -->
                     <div class="space-y-2 bg-slate-900/40 p-4 rounded-2xl border border-emerald-500/10">
-                        
-                        <h3 class="text-emerald-500 uppercase text-[10px] font-black tracking-widest">T60 Decay Timeline (Seconds)</h3>
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                            <h3 class="text-emerald-500 uppercase text-[10px] font-black tracking-widest">T60 Decay Timeline (Seconds)</h3>
+                            <!-- y-axis range: auto-scaling or fixed interval -->
+                            <div class="flex items-center gap-1.5 text-[10px] text-slate-400">
+                                <label for="t60-yrange-mode">Y-axis</label>
+                                <select id="t60-yrange-mode" class="bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-slate-200">
+                                    <option value="auto">Auto</option>
+                                    <option value="fixed">Fixed</option>
+                                </select>
+                                <input id="t60-ymin" type="number" step="0.1" aria-label="T60 y-axis minimum in seconds" class="w-14 bg-slate-950 border border-slate-700 rounded px-1 py-0.5 font-mono text-slate-200 disabled:opacity-40">
+                                <span>–</span>
+                                <input id="t60-ymax" type="number" step="0.1" aria-label="T60 y-axis maximum in seconds" class="w-14 bg-slate-950 border border-slate-700 rounded px-1 py-0.5 font-mono text-slate-200 disabled:opacity-40">
+                                <span>s</span>
+                            </div>
+                        </div>
                         <div class="flex flex-col md:flex-row gap-4 h-[550px]">
                         <div id="t60-chart-container" class="w-full md:w-3/4 h-full relative bg-black/40 rounded-xl border border-emerald-500/5">
                             <!-- TOOL TIP -->
@@ -61,7 +81,21 @@
 
                     <!-- Right Column: C50 Clarity Index -->
                     <div class="space-y-2 bg-slate-900/40 p-4 rounded-2xl border border-emerald-500/10">
-                        <h3 class="text-emerald-500 uppercase text-[10px] font-black tracking-widest">C50 Clarity Timeline (dB)</h3>
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                            <h3 class="text-emerald-500 uppercase text-[10px] font-black tracking-widest">C50 Clarity Timeline (dB)</h3>
+                            <!-- y-axis range: auto-scaling or fixed interval -->
+                            <div class="flex items-center gap-1.5 text-[10px] text-slate-400">
+                                <label for="c50-yrange-mode">Y-axis</label>
+                                <select id="c50-yrange-mode" class="bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-slate-200">
+                                    <option value="auto">Auto</option>
+                                    <option value="fixed">Fixed</option>
+                                </select>
+                                <input id="c50-ymin" type="number" step="1" aria-label="C50 y-axis minimum in dB" class="w-14 bg-slate-950 border border-slate-700 rounded px-1 py-0.5 font-mono text-slate-200 disabled:opacity-40">
+                                <span>–</span>
+                                <input id="c50-ymax" type="number" step="1" aria-label="C50 y-axis maximum in dB" class="w-14 bg-slate-950 border border-slate-700 rounded px-1 py-0.5 font-mono text-slate-200 disabled:opacity-40">
+                                <span>dB</span>
+                            </div>
+                        </div>
                         <div class="flex flex-col md:flex-row gap-4 h-[550px]">
                             <div id="c50-chart-container" class="w-full md:w-3/4 h-full relative bg-black/40 rounded-xl border border-emerald-500/5">
                                 <!-- TOOL TIP -->
@@ -78,10 +112,26 @@
 
                 <div class="lg:col-span-2 bg-slate-900/50 p-4 rounded-xl border border-slate-800">
                     <div class="flex items-center justify-between mb-2">
-                        <h3 class="text-xs font-bold uppercase text-slate-500">Live Spectrogram (Last 200ms)</h3>
-                        <span id="latency-badge" class="text-[10px] font-mono text-slate-500">— ms / inference</span>
+                        <h3 class="text-xs font-bold uppercase text-slate-500">Live Spectrogram — Model Input (Last 4 s)</h3>
+                        <div class="flex items-center gap-3">
+                            <span id="latency-badge" class="text-[10px] font-mono text-slate-500">— ms / inference</span>
+                            <select id="spectrogram-colormap" aria-label="Spectrogram colormap" class="bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-[10px] text-slate-200">
+                                <option value="magma">Magma</option>
+                                <option value="viridis">Viridis</option>
+                            </select>
+                        </div>
                     </div>
-                    <canvas id="spectrogram-canvas" width="800" height="160" class="w-full h-32 bg-black rounded-lg"></canvas>
+                    <div id="live-spec-body">
+                        <div class="relative">
+                            <!-- intrinsic width = 2001 STFT frames of the 4 s model input -->
+                            <canvas id="spectrogram-canvas" width="2001" height="160" class="block w-full h-32 bg-black rounded-lg"></canvas>
+                            <!-- marker for the newest 200 ms (100 of 2001 frames) -->
+                            <div class="absolute inset-y-0 right-0 w-[5%] border-l border-dashed border-white/40 bg-white/5 rounded-r-lg pointer-events-none" title="Newest 200 ms"></div>
+                        </div>
+                        <div class="flex justify-between mt-1 text-[10px] font-mono text-slate-500">
+                            <span>−4 s</span><span>−3 s</span><span>−2 s</span><span>−1 s</span><span>0 s</span>
+                        </div>
+                    </div>
                 </div>
                     
                 <div id="coldPathResults" class="hidden">
@@ -125,9 +175,9 @@
             <div class="space-y-4">
                 <h3 class="text-xs font-bold uppercase tracking-widest text-emerald-500">Research Objective</h3>
                 <p class="leading-relaxed text-sm text-slate-400">
-                    Every room leaves a fingerprint on the sound inside it. Blind Acoustic Parameter Estimation (BAPE) is a machine learning model that listens to ordinary microphone audio and infers the physical acoustics of the space — with no reference signal, no test tones, and no knowledge of the room's dimensions. That's what "blind" means: it works from a single channel of everyday audio, where dedicated acoustic measurements are impractical. 
-                    <br>
-                    It predicts two parameters across seven frequency bands — T60, the reverberation time (how long a sound keeps echoing after its source stops), and C50, a clarity measure (how intelligible speech is at the listener's position). These estimates can improve hearing aids, speech-communication systems, and AR/VR audio.
+                    Blind acoustic parameter estimation infers the acoustic properties of a room from a single-channel recording of ordinary sound, such as speech. The estimation is blind: the parameters are derived from the noisy, reverberant signal alone, without relying on additional information.
+                    <br><br>
+                    BAPE estimates two room-acoustic parameters in seven octave bands: the reverberation time T60, the time for the sound energy to decay by 60 dB, and the clarity index C50, the ratio of early (first 50 ms) to late sound energy in dB. Applications include hearing aids, speech communication, and spatial audio for AR/VR.
                 </p>
             </div>
             <div class="space-y-4">
@@ -154,7 +204,9 @@
         <div class="bg-slate-900/50 p-8 rounded-2xl border border-slate-800 space-y-4">
             <h3 class="text-xs font-bold uppercase tracking-widest text-purple-500">Methodology</h3>
             <p class="leading-relaxed text-sm text-slate-400">
-                The model reads a mel-spectrogram — a compact time-frequency image of the incoming audio — through a transformer encoder. A rolling four-second window slides across the live stream, re-estimating the room roughly five times per second so the readout tracks changes in real time. Crucially, it doesn't emit a single number: for every frequency band it returns a distribution, pairing each T60/C50 estimate with quantiles that express the model's confidence. An ambiguous or noisy moment widens the interval rather than guessing — honest uncertainty instead of false precision.
+                Each 4 s window of audio is converted to a log-mel spectrogram and passed to a pre-trained speech encoder, which compresses it into a latent representation.
+                Parameter-specific heads map this latent to the acoustic parameters: reverberation time T60 and clarity index C50 in seven octave bands (125 Hz – 8 kHz).
+                The uncertainty of each estimate is quantified by a conformal prediction interval, a calibrated range that covers the true value with a guaranteed probability; the shaded bands in the plots show these intervals.
             </p>
         </div>
 
