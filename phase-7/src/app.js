@@ -8,7 +8,10 @@ const jsonResult = document.getElementById('json-result');
 const resultArea = document.getElementById('result-area');
 const coldPathResults = document.getElementById('coldPathResults');
 const audioPlayer = document.getElementById("audio-player")
-const liveSpec = document.getElementById("spectrogram-canvas")
+const liveSpecBody = document.getElementById("live-spec-body")
+const latencyBadge = document.getElementById("latency-badge")
+const smoothingSlider = document.getElementById("smoothing-slider")
+const smoothingReadout = document.getElementById("smoothing-readout")
 
 // Web Audio API
 // Get the current hostname (to solve switching between local and cloud deployment)
@@ -37,11 +40,98 @@ let liveStreamingBuffer = [];
 // offlineAudioBuffer caches the entire recording to make it available for cold path processing
 let offlineAudioBuffer = [];
 
-let currentTimelineData = []; // was null before, now empty array
-let timeCounter = 0; // will serve as time indicator and be increased by 2 for every chunk
+let currentTimelineData = []; // raw estimates as received from the backend, one entry per 200 ms
+let timeCounter = 0; // will serve as time indicator and be increased by 0.2 for every chunk
 
 let lockedT60ParamId = null;
 let lockedC50ParamId = null;
+
+// RECURSIVE AVERAGING (SMOOTHING)
+// y[n] = α·y[n−1] + (1−α)·x[n], α in [0, 1); α = 0 disables smoothing
+// smoothedTimelineData runs parallel to currentTimelineData and is always computed over the FULL history,
+// so the filter state does not restart at the left edge of the rolling chart window
+const ESTIMATE_INTERVAL_S = 0.2;
+const MAX_SMOOTHING_ALPHA = 0.99;
+const SMOOTHING_STORAGE_KEY = "bape.smoothingAlpha";
+const SMOOTHED_KEYS = ["t60_params", "c50_params"];
+let smoothingAlpha = loadSmoothingAlpha();
+let smoothedTimelineData = [];
+
+// charts show a rolling window while streaming and the full session once cold-path results are in
+const CHART_HISTORY_POINTS = 50;
+let showFullHistory = false;
+
+// localStorage throws when storage is blocked (e.g. cookies disabled); smoothing then just isn't persisted
+function loadSmoothingAlpha() {
+    try {
+        const stored = parseFloat(localStorage.getItem(SMOOTHING_STORAGE_KEY));
+        return Number.isFinite(stored) ? Math.min(Math.max(stored, 0), MAX_SMOOTHING_ALPHA) : 0;
+    } catch {
+        return 0;
+    }
+}
+
+function saveSmoothingAlpha(alpha) {
+    try {
+        localStorage.setItem(SMOOTHING_STORAGE_KEY, String(alpha));
+    } catch { /* not persisted */ }
+}
+
+// one filter step per array element; nulls (non-finite values sanitized by the backend) hold the previous output
+function smoothArray(prevSmoothed, raw, alpha) {
+    return raw.map((x, i) => {
+        const y = prevSmoothed ? prevSmoothed[i] : null;
+        if (x === null || x === undefined) return y ?? null;
+        if (y === null || y === undefined) return x; // initialise with the first valid value, not 0
+        return alpha * y + (1 - alpha) * x;
+    });
+}
+
+// returns a smoothed copy of a raw timeline window; the raw window is kept on .raw for the tooltip
+function smoothWindow(prevSmoothed, rawWindow, alpha) {
+    const smoothed = { ...rawWindow, raw: rawWindow };
+    for (const key of SMOOTHED_KEYS) {
+        smoothed[key] = smoothArray(prevSmoothed ? prevSmoothed[key] : null, rawWindow[key], alpha);
+    }
+    return smoothed;
+}
+
+function recomputeSmoothing() {
+    smoothedTimelineData = [];
+    let prev = null;
+    for (const rawWindow of currentTimelineData) {
+        prev = smoothWindow(prev, rawWindow, smoothingAlpha);
+        smoothedTimelineData.push(prev);
+    }
+}
+
+function updateSmoothingReadout() {
+    if (smoothingAlpha === 0) {
+        smoothingReadout.innerText = "Temporal smoothing: off";
+        return;
+    }
+    // time constant of the first-order IIR filter at one estimate per 200 ms
+    const tau = -ESTIMATE_INTERVAL_S / Math.log(smoothingAlpha);
+    smoothingReadout.innerText = `Temporal smoothing: τ ≈ ${tau.toFixed(1)} s`;
+}
+
+smoothingSlider.value = smoothingAlpha;
+updateSmoothingReadout();
+smoothingSlider.addEventListener("input", () => {
+    smoothingAlpha = Math.min(Math.max(parseFloat(smoothingSlider.value) || 0, 0), MAX_SMOOTHING_ALPHA);
+    saveSmoothingAlpha(smoothingAlpha);
+    updateSmoothingReadout();
+    // re-apply the new α to the whole history so the plotted curve stays consistent
+    recomputeSmoothing();
+    redrawCharts();
+});
+
+function redrawCharts() {
+    if (smoothedTimelineData.length === 0) return;
+    const data = showFullHistory ? smoothedTimelineData : smoothedTimelineData.slice(-CHART_HISTORY_POINTS);
+    drawChart(data, 't60_params', 't60-chart-container', 'T60 Decay (Seconds)');
+    drawChart(data, 'c50_params', 'c50-chart-container', 'C50 Clarity (dB)');
+}
 
 // FREQUENCY BANDS
 const bandLabels = [
@@ -55,10 +145,103 @@ const bandLabels = [
     ];
 
 // COLOR SCHEME
-// use D3 sequential color scheme, 
+// use D3 sequential color scheme,
 // https://d3js.org/d3-scale-chromatic/sequential#interpolateWarm
 const colorScale = d3.scaleSequential(d3.interpolateWarm)
     .domain([0, 6]); // 0 is 125Hz (Bass), 6 is 8kHz (Treble)
+
+// Y-AXIS RANGE
+// each chart either auto-scales to its data or uses a fixed interval entered by the user (persisted per chart)
+const Y_RANGE_CONTROLS = {
+    t60_params: { prefix: "t60", defaults: [0, 2] },    // seconds
+    c50_params: { prefix: "c50", defaults: [-10, 30] }, // dB
+};
+const yRangeSettings = {};
+
+// returns [min, max] if the chart is set to a valid fixed range, otherwise null (= auto-scaling)
+function getFixedYDomain(paramKey) {
+    const s = yRangeSettings[paramKey];
+    if (!s || s.mode !== "fixed") return null;
+    return Number.isFinite(s.min) && Number.isFinite(s.max) && s.min < s.max ? [s.min, s.max] : null;
+}
+
+function setupYRangeControls(paramKey) {
+    const { prefix, defaults } = Y_RANGE_CONTROLS[paramKey];
+    const modeSelect = document.getElementById(`${prefix}-yrange-mode`);
+    const minInput = document.getElementById(`${prefix}-ymin`);
+    const maxInput = document.getElementById(`${prefix}-ymax`);
+    const storageKey = `bape.yRange.${paramKey}`;
+
+    let stored = null;
+    try { stored = JSON.parse(localStorage.getItem(storageKey)); } catch { /* not persisted */ }
+    const settings = {
+        mode: stored?.mode === "fixed" ? "fixed" : "auto",
+        min: Number.isFinite(stored?.min) ? stored.min : defaults[0],
+        max: Number.isFinite(stored?.max) ? stored.max : defaults[1],
+    };
+    yRangeSettings[paramKey] = settings;
+    modeSelect.value = settings.mode;
+    minInput.value = settings.min;
+    maxInput.value = settings.max;
+
+    const apply = () => {
+        settings.mode = modeSelect.value;
+        settings.min = parseFloat(minInput.value);
+        settings.max = parseFloat(maxInput.value);
+        const fixed = settings.mode === "fixed";
+        minInput.disabled = !fixed;
+        maxInput.disabled = !fixed;
+        // an invalid interval (empty or min >= max) falls back to auto-scaling and is outlined in red
+        const invalid = fixed && getFixedYDomain(paramKey) === null;
+        for (const input of [minInput, maxInput]) {
+            input.classList.toggle("ring-1", invalid);
+            input.classList.toggle("ring-red-500", invalid);
+        }
+        try { localStorage.setItem(storageKey, JSON.stringify(settings)); } catch { /* not persisted */ }
+        redrawCharts();
+    };
+    modeSelect.addEventListener("change", apply);
+    minInput.addEventListener("input", apply);
+    maxInput.addEventListener("input", apply);
+    apply();
+}
+setupYRangeControls("t60_params");
+setupYRangeControls("c50_params");
+
+// SPECTROGRAM COLORMAP
+// perceptually uniform colormaps; the bottom of the display range (−3σ and below, incl. −inf) maps to (near) black in magma
+const SPECTROGRAM_COLORMAPS = { magma: d3.interpolateMagma, viridis: d3.interpolateViridis };
+const COLORMAP_STORAGE_KEY = "bape.spectrogramColormap";
+const colormapSelect = document.getElementById("spectrogram-colormap");
+let spectrogramLut = null;            // 256 × RGB lookup table, indexed by the uint8 intensity
+const lastSpectrogramPaints = new Map(); // canvasId -> { intensityAt, shape }, to repaint on colormap change
+
+function buildColormapLut(name) {
+    const interpolate = SPECTROGRAM_COLORMAPS[name] ?? d3.interpolateMagma;
+    const lut = new Uint8ClampedArray(256 * 3);
+    for (let i = 0; i < 256; i++) {
+        const c = d3.rgb(interpolate(i / 255));
+        lut[i * 3] = c.r;
+        lut[i * 3 + 1] = c.g;
+        lut[i * 3 + 2] = c.b;
+    }
+    return lut;
+}
+
+function setSpectrogramColormap(name) {
+    const valid = name in SPECTROGRAM_COLORMAPS ? name : "magma";
+    colormapSelect.value = valid;
+    spectrogramLut = buildColormapLut(valid);
+    try { localStorage.setItem(COLORMAP_STORAGE_KEY, valid); } catch { /* not persisted */ }
+    for (const [canvasId, { intensityAt, shape }] of lastSpectrogramPaints) {
+        paintSpectrogram(intensityAt, shape, canvasId);
+    }
+}
+
+let storedColormap = null;
+try { storedColormap = localStorage.getItem(COLORMAP_STORAGE_KEY); } catch { /* not persisted */ }
+setSpectrogramColormap(storedColormap);
+colormapSelect.addEventListener("change", () => setSpectrogramColormap(colormapSelect.value));
 
 // RECORDING LOGIC
 async function startRecording(){
@@ -204,18 +387,18 @@ async function uploadAndProcessRecording() {
             const audioUrl = URL.createObjectURL(wavBlob);
 
             coldPathResults.classList.remove('hidden');
-            liveSpec.classList.add('hidden');
+            liveSpecBody.classList.add('hidden');
             audioPlayer.src = audioUrl;
 
             const processedSpec = await fetch(spec_download_url, { method: 'GET' });
             const specJson = await processedSpec.json();
-            
+
             // Pass JSON values directly to your existing canvas rendering functions
             renderSpectrogram(specJson.data, specJson.shape, "cold-path-spectrogram-canvas");
 
-            // Re-render D3 charts with FULL session history (0s to end)
-            drawChart(currentTimelineData, 't60_params', 't60-chart-container', 'T60 Decay (Seconds)');
-            drawChart(currentTimelineData, 'c50_params', 'c50-chart-container', 'C50 Clarity (dB)');
+            // Re-render D3 charts with FULL session history (0s to end); also used by resize and slider redraws from now on
+            showFullHistory = true;
+            redrawCharts();
 
             // Reset Audio Buffer
             // Reset the buffer for the next session
@@ -365,23 +548,20 @@ function drawChart(timelineData, paramKey, divContainerId, yAxisLabel) {
         const paramsAndIntervals = timelineData.map(d => {
             // BAPEs array has 21 items
             // param 0 uses indices 0,1,2 – param 1 uses 3,4,5 – …
-            const paramArray = d[paramKey];
+            const paramArray = d[paramKey]; // smoothed values (identical to raw when α = 0)
+            const rawArray = d.raw ? d.raw[paramKey] : paramArray;
             return {
                 time: d.timestamp_step,
                 low:  paramArray[p * 3], // Lower bound of confidence interval for parameter[p]
                 val:  paramArray[p * 3 + 1], // Actual estimate of parameter[p]
-                high: paramArray[p * 3 + 2] // Upper bound of confidence interval for parameter[p]
+                high: paramArray[p * 3 + 2], // Upper bound of confidence interval for parameter[p]
+                rawVal: rawArray[p * 3 + 1] // unsmoothed estimate, shown in the tooltip
             };
         });
         // extend the last data point to show the tail end of the last result
         if (paramsAndIntervals.length > 0) {
             const lastPoint = paramsAndIntervals[paramsAndIntervals.length - 1];
-            paramsAndIntervals.push({
-                time: lastPoint.time + 4, // Add the 4-second window
-                low: lastPoint.low,
-                val: lastPoint.val,
-                high: lastPoint.high
-            });
+            paramsAndIntervals.push({ ...lastPoint, time: lastPoint.time + 4 }); // Add the 4-second window
         }
     // add to seriesData
     seriesData.push({ id: p, values: paramsAndIntervals }); 
@@ -406,17 +586,26 @@ function drawChart(timelineData, paramKey, divContainerId, yAxisLabel) {
         .range([50, width - 20]); // OUTPUT starting at 50px and ending 20px before max width    
     
     // y-axis scale: estimates
+    // fixed interval if the user set one, otherwise auto-scale:
+    // pad by 10% of the value RANGE (not by multiplying min/max, which shrinks the domain for negative values such as C50 in dB)
+    // d3.min/max ignore nulls; fall back to [0, 1] if every value is null
+    let yDomain = getFixedYDomain(paramKey);
+    if (!yDomain) {
+        const yMin = d3.min(allValues, d => d.low) ?? 0;
+        const yMax = d3.max(allValues, d => d.high) ?? 1;
+        const yPad = (yMax - yMin) * 0.1 || Math.abs(yMax) * 0.1 || 1;
+        yDomain = [yMin - yPad, yMax + yPad];
+    }
     const yScale = d3.scaleLinear()
-        .domain([
-            d3.min(allValues, d => d.low) * 0.9, // INPUT MIN is lowest lower bound value (d.low); scale by 0.9 to add space beneath
-            d3.max(allValues, d => d.high) * 1.1 // INPUT MX is highest upper bound value (d.high); scale by 1.1 to add space above
-        ])
+        .domain(yDomain)
         .range([height - 30, 20]); // OUTPUT starting at (max height - 30px), ending at 20px height
     
     // create an area chart with .low and .high; on top, create a line chart with the actual .val
     
     // create area generator
+    // .defined() leaves gaps for null (non-finite) values instead of drawing them at 0
     const areaGenerator = d3.area()
+        .defined(d => d.low != null && d.high != null)
         .x(d => xScale(d.time)) //get x-value from time step
         .y0(d => yScale(d.low)) //get lower bound confidence
         .y1(d => yScale(d.high)) //get upper bound confidence
@@ -425,6 +614,7 @@ function drawChart(timelineData, paramKey, divContainerId, yAxisLabel) {
 
     //   create line generator
     const lineGenerator = d3.line()
+        .defined(d => d.val != null)
         .x(d => xScale(d.time)) // take timestampe_step values and scale to x-axis
         .y(d => yScale(d.val)) // take BAPEs value at index[1]
         //optional line-smoothing
@@ -436,12 +626,23 @@ function drawChart(timelineData, paramKey, divContainerId, yAxisLabel) {
     // We visualize each of the 7 octave bands with a line graph for the timeline of actual estimates and an area chart for the timeline of the related confidence intervall
     // we use d.id as the selector for each group
     
+    // clip lines/areas to the plot area, so values outside a fixed y-range don't spill over the axes
+    const clipId = `${paramKey}-plot-clip`;
+    svg.append("defs").append("clipPath")
+        .attr("id", clipId)
+        .append("rect")
+        .attr("x", 50)
+        .attr("y", 20)
+        .attr("width", Math.max(0, width - 70))
+        .attr("height", Math.max(0, height - 50));
+
     // Create groups for each frequency band
     const groups = svg.selectAll(".parameter-group")
         .data(seriesData)
         .enter()
         .append("g")
-        .attr("class", d => `parameter-group param-${d.id}`) // class to toggle 
+        .attr("class", d => `parameter-group param-${d.id}`) // class to toggle
+        .attr("clip-path", `url(#${clipId})`);
 
     // Append area graph to each group
     groups.append("path")
@@ -518,9 +719,11 @@ function drawChart(timelineData, paramKey, divContainerId, yAxisLabel) {
             const windowStartX = xScale(currentData.time);
             const windowEndX = xScale(currentData.time + 4);
             const pointX = xScale(currentData.time + 2);
+            // keep the tooltip inside the plot area, also when the value lies outside a fixed y-range
+            const tooltipY = currentData.val != null ? Math.min(Math.max(yScale(currentData.val), 20), height - 30) : 20;
             tooltip
                 .style("left", pointX + "px")
-                .style("top", (yScale(currentData.val) - 35) + "px")
+                .style("top", (tooltipY - 35) + "px")
                 .style("opacity", 1);
 
             // Focus Masks
@@ -535,10 +738,14 @@ function drawChart(timelineData, paramKey, divContainerId, yAxisLabel) {
             tooltip.select(".tt-header")
                 .text(`${bandLabels[activeBandId].freq} (${bandLabels[activeBandId].desc})`);
 
+            const fmt = (v, digits) => v == null ? "—" : v.toFixed(digits);
+            const estimateLine = smoothingAlpha > 0
+                ? `Estimate: ${fmt(currentData.val, 3)} (raw ${fmt(currentData.rawVal, 3)})<br>`
+                : `Estimate: ${fmt(currentData.val, 3)}<br>`;
             tooltip.select(".tt-value")
                 .html(
-                `Estimate: ${currentData.val.toFixed(3)}<br>` +
-                `Interval: ${currentData.low.toFixed(2)} – ${currentData.high.toFixed(2)}<br><br>`+
+                estimateLine +
+                `Interval: ${fmt(currentData.low, 2)} – ${fmt(currentData.high, 2)}<br><br>`+
                 `Time: ${currentData.time.toFixed(1)} s - ${(currentData.time + 4).toFixed(1)} s`
                 );
         })
@@ -579,39 +786,66 @@ function drawChart(timelineData, paramKey, divContainerId, yAxisLabel) {
 }
 
 // Spectrogram rendering
+// Cold path: standardized float values (flat or 2D array), mapped from [-3, +3] to [0, 255]
+// (the same mapping is applied server-side for the live spectrogram, see encode_spectrogram_u8 in main.py)
 function renderSpectrogram(data, shape, canvasId) {
+    const is2D = Array.isArray(data[0]);
+    const numFrames = shape[1];
+    paintSpectrogram((bin, frame) => {
+        // Read value safely whether data is passed as flat Array or 2D Array
+        const val = is2D ? data[bin][frame] : data[bin * numFrames + frame];
+        // Normalize float [-3, +3] to colormap index [0, 255]
+        const intensity = Math.floor(((val + 3) / 6) * 255);
+        return Math.max(0, Math.min(255, intensity));
+    }, shape, canvasId);
+}
+
+// Live (hot path): pre-quantized uint8 intensities, row-major [bin][frame]
+function renderSpectrogramBytes(bytes, shape, canvasId) {
+    const numFrames = shape[1];
+    paintSpectrogram((bin, frame) => bytes[bin * numFrames + frame], shape, canvasId);
+}
+
+function decodeBase64ToBytes(b64) {
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+}
+
+// intensityAt(bin, frame) returns a colormap index in [0, 255]
+function paintSpectrogram(intensityAt, shape, canvasId) {
     const visibleCanvas = document.getElementById(canvasId);
     if (!visibleCanvas) return;
+    lastSpectrogramPaints.set(canvasId, { intensityAt, shape });
     const visibleCtx = visibleCanvas.getContext("2d");
-    
-    // Deconstruct dimensions (e.g., [16, 100] for live, [16, 7200] for cold path)
+
+    // Deconstruct dimensions (e.g., [16, 2001] for live, [16, 7200] for cold path)
     const [numBins, numFrames] = shape;
-    
+
     // 1. Create offscreen buffer canvas matching exact data dimensions
     const offscreenCanvas = document.createElement("canvas");
     offscreenCanvas.width = numFrames;
     offscreenCanvas.height = numBins;
     const offscreenCtx = offscreenCanvas.getContext("2d");
-    
+
     const imgData = offscreenCtx.createImageData(numFrames, numBins);
-    
+
     for (let bin = 0; bin < numBins; bin++) {
         for (let frame = 0; frame < numFrames; frame++) {
-            // Read value safely whether data is passed as flat Array or 2D Array
-            const val = Array.isArray(data[0]) ? data[bin][frame] : data[bin * numFrames + frame];
-            
-            // Normalize float [-3, +3] to green intensity [0, 255]
-            let intensity = Math.floor(((val + 3) / 6) * 255);
-            intensity = Math.max(0, Math.min(255, intensity));
-            
+            const intensity = intensityAt(bin, frame);
+
             // Flip row vertically so low frequencies sit at the bottom
             const flippedBin = numBins - 1 - bin;
             const pixelIndex = (flippedBin * numFrames + frame) * 4;
             
-            imgData.data[pixelIndex]     = 0;         // Red
-            imgData.data[pixelIndex + 1] = intensity; // Green Glow
-            imgData.data[pixelIndex + 2] = 0;         // Blue
-            imgData.data[pixelIndex + 3] = 255;       // Alpha
+            const lutIndex = intensity * 3;
+            imgData.data[pixelIndex]     = spectrogramLut[lutIndex];     // Red
+            imgData.data[pixelIndex + 1] = spectrogramLut[lutIndex + 1]; // Green
+            imgData.data[pixelIndex + 2] = spectrogramLut[lutIndex + 2]; // Blue
+            imgData.data[pixelIndex + 3] = 255;                          // Alpha
         }
     }
     
@@ -630,12 +864,10 @@ ws.onmessage = function(event) {
     // parse the data from the main.py backend, which is on the other end of the websocket connection
     const incomingData = JSON.parse(event.data);
 
-    //render spectrogram
-    if (incomingData.spectrogram_latest100frames) {
-        renderSpectrogram(
-            incomingData.spectrogram_latest100frames, 
-            [16, 100], // standard size of hot path slice
-            "spectrogram-canvas");
+    // render spectrogram: the full 4 s window the model received, as uint8/base64 (shape [16, 2001])
+    if (incomingData.spectrogram_window) {
+        const { shape, b64 } = incomingData.spectrogram_window;
+        renderSpectrogramBytes(decodeBase64ToBytes(b64), shape, "spectrogram-canvas");
     }
     const t60Params = incomingData.t60_bapes.params[0].flat();
     const t60Quantiles = incomingData.t60_bapes.quantiles[0].flat();
@@ -659,17 +891,21 @@ ws.onmessage = function(event) {
     // increase the time counter by 200ms for every websocket message
     timeCounter += 0.2;
 
-    // streaming windows are pushed to the currentTimelineData array
+    // streaming windows are pushed to the currentTimelineData array (raw) …
     currentTimelineData.push(newWindow);
+    // … and one recursive-averaging step continues the smoothed timeline
+    const prevSmoothed = smoothedTimelineData.length > 0 ? smoothedTimelineData[smoothedTimelineData.length - 1] : null;
+    smoothedTimelineData.push(smoothWindow(prevSmoothed, newWindow, smoothingAlpha));
 
     // Log performance metrics
     console.log(`Inference took: ${incomingData.inference_time_ms} ms`);
+    latencyBadge.innerText = `${incomingData.inference_time_ms} ms / inference`;
 
     // unhide result area
     resultArea.classList.remove('hidden');
 
-    // peel spectrogram_latest100frames from incomingData for display in JSON result area
-    const { spectrogram_latest100frames, ...rest } = incomingData;
+    // peel spectrogram_window from incomingData for display in JSON result area (raw, unsmoothed values)
+    const { spectrogram_window, ...rest } = incomingData;
     const displayData = {
         ...rest,
         t60_bapes: { params: rest.t60_bapes.params, quantiles: rest.t60_bapes.quantiles },
@@ -681,25 +917,15 @@ ws.onmessage = function(event) {
 
 
     // as we stream every 200ms / 5 data points per second / at 5Hz, we instruct the D3 frontend to render 300 SVG paths per minute, which might lead to a lag
-    // to prevent the DOM from breaking under the payload, a 10s rollingHistory is created which instructs the D3 function to only render the last 50 data points / 10 seconds 
-    const rollingHistory = currentTimelineData.slice(-50);
-
-    // draw charts
-    drawChart(rollingHistory, 't60_params', 't60-chart-container', 'T60 Decay (Seconds)');
-    drawChart(rollingHistory, 'c50_params', 'c50-chart-container', 'C50 Clarity (dB)');
+    // to prevent the DOM from breaking under the payload, redrawCharts() only renders the last CHART_HISTORY_POINTS (50) data points / 10 seconds while streaming
+    redrawCharts();
 };
 
 // re-render D3 graphs on window resize
 let resizeTimer;
 window.addEventListener("resize", () => {
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => {
-        const rollingHistory = currentTimelineData.slice(-50);   // recompute, module-scoped source
-        if (rollingHistory.length) {                              // .length, not truthiness
-            drawChart(rollingHistory, 't60_params', 't60-chart-container', 'T60 Decay (Seconds)');
-            drawChart(rollingHistory, 'c50_params', 'c50-chart-container', 'C50 Clarity (dB)');
-        }
-    }, 200);
+    resizeTimer = setTimeout(redrawCharts, 200);
 });
 
 
