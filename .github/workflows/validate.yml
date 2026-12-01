@@ -1,6 +1,7 @@
 name: Terraform fmt, validate and actionlint
 on:
   pull_request:
+    branches: [main]
   push:
     branches: [main]
     paths: ['**.tf', '.github/workflows/**', '**/.terraform.lock.hcl']
