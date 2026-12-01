@@ -2,12 +2,6 @@ name: ruff check
 on:
   pull_request:
     branches: [main]
-    paths: [
-      '**.py', 
-      'ruff.toml',
-      '.github/workflows/ruff_check.yml'
-      ]
-
   push:
     branches: [main]
     paths: [
