@@ -7,7 +7,7 @@ on:
     paths: ['**.tf', '.github/workflows/**', '**/.terraform.lock.hcl']
 jobs:
   terraform:
-    name: Terraform Validate
+    name: Terraform Validate and Format
     runs-on: ubuntu-latest
     
     steps:

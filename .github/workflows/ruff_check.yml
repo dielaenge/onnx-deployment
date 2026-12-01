@@ -1,4 +1,4 @@
-name: ruff check
+name: Ruff Check
 on:
   pull_request:
     branches: [main]
