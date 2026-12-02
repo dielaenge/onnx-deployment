@@ -139,7 +139,6 @@ installed cleanly via the Dockerfile rather than configuring it manually directl
 - **Carried forward:** the CloudFront-fronts-everything pattern, the claim-check pattern, and the
   retention policy all survive into later phases.
 
-The open question this phase leaves behind is the one Phase 5 picks up: Lambda solved *cost*, but
-configuring it involved a growing pile of imperative CLI calls and JSON config files. The next step
-is not a different compute model but a different **way of describing infrastructure** —
-Infrastructure as Code.
+## Lookout to phase 5
+
+The open question this phase leaves behind is the one Phase 5 picks up: Lambda solved *cost*, but configuring it involved a growing pile of imperative CLI calls and JSON config files. The next step therefor includes a different way of describing infrastructure: Infrastructure as Code inm Terraform. But we will also substitute Lambda with antoher serverless compute service, the Elastic Container Service in Fargate mode.
