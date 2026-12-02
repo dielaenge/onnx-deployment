@@ -268,7 +268,7 @@ This is a trade of *idle cost* for *latency*, the opposite of Phase 4's trade.
 - pulling model independently from a model registry
 
 
-## Lookout for phase 5
+## Lookout for phase 6
 This architecture is foundationally determined by static request / response HTTP states, which cannot represent an ongoing audio processing stream. 
 All processing (normalization, slicing, inference) can only start when the *finished* recording is received.
 The BAPE model itself can continuously consume 4-second slices, one at a time, which is the objective for phase 6: recording, processing and infering a live audio stream. This is achieved by a change of protocol (from HTTP REST API to WebSocket), so the foundational compute platform mostly stays unchanged.
